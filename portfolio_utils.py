@@ -395,6 +395,130 @@ def fit_min_cvar(returns_window, alpha=0.05, **kwargs):
 # Walk-forward harness
 # ---------------------------------------------------------------------------
 
+def _apply_cap(weights, cap):
+    """Cap individual weights at `cap` and renormalize.
+
+    Iterative redistribution: when a weight is capped, the excess is
+    re-distributed proportionally among non-capped weights. If that
+    pushes another weight over the cap, iterate.
+    """
+    w = np.asarray(weights, dtype=float).copy()
+    for _ in range(50):
+        over = w > cap
+        if not over.any():
+            break
+        excess = (w[over] - cap).sum()
+        w[over] = cap
+        non_capped = ~over
+        if not non_capped.any():
+            break
+        denom = w[non_capped].sum()
+        if denom <= 0:
+            w[non_capped] = excess / non_capped.sum()
+        else:
+            w[non_capped] += excess * (w[non_capped] / denom)
+    s = w.sum()
+    return w / s if s > 0 else w
+
+
+def walk_forward_realistic(returns, fit_fn,
+                            train_window_days=504, rebalance_freq='QS',
+                            cost_bps_per_side=0.0, rebalance_threshold=None,
+                            weight_cap=None, **fit_kwargs):
+    """Walk-forward with drift tracking, transaction costs, threshold rebalancing,
+    and per-asset weight caps.
+
+    Differences from `walk_forward`:
+    - Weights *drift* between rebalances (portfolio returns reflect drifted
+      weights, not target weights)
+    - At each scheduled rebalance, may skip the trade if max-drift < threshold
+    - Charges turnover * cost on the first day of each executed rebalance
+    - Applies a per-asset cap via iterative redistribution before trading
+
+    Returns
+    -------
+    oos_returns : pd.Series of daily portfolio returns, net of costs
+    weights_history : pd.DataFrame of post-rebalance weights at each scheduled date
+    cost_log : pd.DataFrame with turnover, cost, and rebalanced flag per scheduled date
+    """
+    if len(returns) <= train_window_days:
+        raise ValueError(f"Need >{train_window_days} days; got {len(returns)}.")
+
+    first_fit_date = returns.index[train_window_days]
+    rebalance_dates = pd.date_range(
+        start=first_fit_date, end=returns.index[-1], freq=rebalance_freq
+    )
+
+    n = returns.shape[1]
+    oos = pd.Series(np.nan, index=returns.index, dtype=float)
+    weights_history = []
+    cost_log = []
+    current_weights = None
+    cost_per_side = cost_bps_per_side / 10_000.0
+
+    for i, date in enumerate(rebalance_dates):
+        train = returns[returns.index < date].tail(train_window_days)
+        if len(train) < train_window_days:
+            continue
+
+        target = fit_fn(train, **fit_kwargs)
+        if weight_cap is not None:
+            target = _apply_cap(target, weight_cap)
+
+        if current_weights is None:
+            rebalanced = True
+            turnover = float(target.sum())  # entering from cash
+        elif rebalance_threshold is not None:
+            drift = float(np.max(np.abs(current_weights - target)))
+            rebalanced = drift >= rebalance_threshold
+            turnover = float(np.sum(np.abs(current_weights - target))) if rebalanced else 0.0
+        else:
+            rebalanced = True
+            turnover = float(np.sum(np.abs(current_weights - target)))
+
+        if rebalanced:
+            current_weights = target.copy()
+            cost = turnover * cost_per_side
+        else:
+            cost = 0.0  # current_weights remains drifted
+
+        cost_log.append({
+            'date': date, 'turnover': turnover, 'cost': cost, 'rebalanced': rebalanced,
+        })
+        weights_history.append({'date': date, **dict(zip(returns.columns, current_weights))})
+
+        next_date = (rebalance_dates[i + 1] if i + 1 < len(rebalance_dates)
+                     else returns.index[-1] + pd.Timedelta(days=1))
+        hold = returns[(returns.index >= date) & (returns.index < next_date)]
+        if len(hold) == 0:
+            continue
+
+        # Track drift day-by-day during the hold period
+        w_now = current_weights.copy()
+        port_daily = np.zeros(len(hold))
+        hold_vals = hold.values
+        for t in range(len(hold)):
+            r_t = hold_vals[t]
+            port_ret = float(w_now @ r_t)
+            port_daily[t] = port_ret
+            # Drift: each asset's weight grows by (1 + r_i) / (1 + r_p)
+            growth = 1.0 + port_ret
+            if growth > 0:
+                w_now = w_now * (1.0 + r_t) / growth
+
+        if cost > 0:
+            port_daily[0] -= cost
+
+        oos.loc[hold.index] = port_daily
+        current_weights = w_now  # carry drifted weights into next period
+
+    return (
+        oos.dropna(),
+        pd.DataFrame(weights_history).set_index('date'),
+        pd.DataFrame(cost_log).set_index('date'),
+    )
+
+
 def walk_forward(returns, fit_fn, train_window_days=504, rebalance_freq='QS', **fit_kwargs):
     """Refit weights on a trailing window, hold to next rebalance date.
 
