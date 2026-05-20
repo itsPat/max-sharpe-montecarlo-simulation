@@ -127,6 +127,97 @@ def fit_max_sortino(returns_window, rf_annual=0.04, periods_per_year=252):
     return result.x
 
 
+# ---------------------------------------------------------------------------
+# Better estimators (v4)
+# ---------------------------------------------------------------------------
+
+def ledoit_wolf_cov(returns_window, periods_per_year=252):
+    """Ledoit-Wolf shrinkage of the daily sample covariance, annualized.
+
+    Pulls noisy off-diagonals of the sample covariance toward a scaled
+    identity matrix, with the shrinkage intensity chosen analytically to
+    minimize expected mean-squared error. Stabilizes the covariance
+    estimate dramatically when T is not >> N.
+    """
+    from sklearn.covariance import LedoitWolf
+    lw = LedoitWolf().fit(returns_window.values)
+    return lw.covariance_ * periods_per_year
+
+
+def black_litterman_mu(returns_window, market_caps,
+                        views_P=None, views_Q=None, view_omega=None,
+                        tau=0.05, delta=2.5,
+                        cov=None, periods_per_year=252):
+    """Black-Litterman posterior expected returns (annualized).
+
+    Combines a market-cap-implied equilibrium prior with optional
+    investor views via the standard Black-Litterman Bayesian update.
+
+    Parameters
+    ----------
+    market_caps : array of length N
+        Relative market caps of each asset. Will be normalized to sum to 1.
+    views_P : K x N matrix or None
+        Each row is a portfolio of assets that the view applies to.
+    views_Q : length-K vector or None
+        Expected annual return under each view.
+    view_omega : K x K matrix or None
+        View covariance (uncertainty). If None, uses a default
+        proportional to P (tau Σ) Pᵀ — He & Litterman's choice.
+    tau : float
+        Prior precision scalar. Smaller = stronger trust in the
+        equilibrium prior (Idzorek's default ~0.025-0.05).
+    delta : float
+        Market risk-aversion coefficient (~2.5 is the He-Litterman
+        canonical value, derived from the equity premium).
+    """
+    cov = cov if cov is not None else returns_window.cov().values * periods_per_year
+    w_mkt = np.asarray(market_caps, dtype=float)
+    w_mkt = w_mkt / w_mkt.sum()
+
+    # Reverse-optimization: which returns would make market weights optimal?
+    pi = delta * cov @ w_mkt
+
+    if views_P is None or views_Q is None:
+        return pi
+
+    P = np.asarray(views_P, dtype=float)
+    Q = np.asarray(views_Q, dtype=float)
+    if view_omega is None:
+        view_omega = np.diag(np.diag(P @ (tau * cov) @ P.T))
+    omega = np.asarray(view_omega, dtype=float)
+
+    tau_sigma_inv = np.linalg.inv(tau * cov)
+    omega_inv = np.linalg.inv(omega)
+    M = tau_sigma_inv + P.T @ omega_inv @ P
+    rhs = tau_sigma_inv @ pi + P.T @ omega_inv @ Q
+    return np.linalg.solve(M, rhs)
+
+
+def fit_max_sharpe_lw(returns_window, rf_annual=0.04, periods_per_year=252):
+    """max-Sharpe with Ledoit-Wolf shrunken covariance, sample mean."""
+    mu = returns_window.mean().values * periods_per_year
+    cov = ledoit_wolf_cov(returns_window, periods_per_year)
+    return _max_sharpe_from_moments(mu, cov, rf_annual)
+
+
+def fit_max_sharpe_bl(returns_window, market_caps,
+                      views_P=None, views_Q=None, view_omega=None,
+                      tau=0.05, delta=2.5,
+                      rf_annual=0.04, periods_per_year=252,
+                      use_lw_cov=True):
+    """max-Sharpe with Black-Litterman mean and (default) LW covariance."""
+    cov = (ledoit_wolf_cov(returns_window, periods_per_year)
+           if use_lw_cov
+           else returns_window.cov().values * periods_per_year)
+    mu = black_litterman_mu(
+        returns_window, market_caps,
+        views_P=views_P, views_Q=views_Q, view_omega=view_omega,
+        tau=tau, delta=delta, cov=cov, periods_per_year=periods_per_year,
+    )
+    return _max_sharpe_from_moments(mu, cov, rf_annual)
+
+
 def fit_min_cvar(returns_window, alpha=0.05, **kwargs):
     """Long-only minimum-CVaR portfolio via Rockafellar-Uryasev LP.
 
