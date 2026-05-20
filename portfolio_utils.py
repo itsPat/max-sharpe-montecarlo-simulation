@@ -97,6 +97,69 @@ def fit_equal_weight(returns_window, **kwargs):
     return np.ones(n) / n
 
 
+def fit_max_sortino(returns_window, rf_annual=0.04, periods_per_year=252):
+    """Long-only max-Sortino via SLSQP.
+
+    Replaces the variance denominator in Sharpe with downside deviation —
+    only periods where return < rf contribute to "risk."
+    """
+    rf_daily = rf_annual / periods_per_year
+    R = returns_window.values
+    n = R.shape[1]
+
+    def neg_sortino(w):
+        port_daily = R @ w
+        excess = port_daily - rf_daily
+        downside = np.minimum(excess, 0)
+        downside_dev = np.sqrt(np.mean(downside ** 2)) * np.sqrt(periods_per_year)
+        if downside_dev == 0:
+            return 0.0
+        ann_return = port_daily.mean() * periods_per_year
+        return -(ann_return - rf_annual) / downside_dev
+
+    result = minimize(
+        neg_sortino,
+        np.ones(n) / n,
+        method='SLSQP',
+        bounds=[(0.0, 1.0)] * n,
+        constraints=[{'type': 'eq', 'fun': lambda w: w.sum() - 1.0}],
+    )
+    return result.x
+
+
+def fit_min_cvar(returns_window, alpha=0.05, **kwargs):
+    """Long-only minimum-CVaR portfolio via Rockafellar-Uryasev LP.
+
+    CVaR_alpha = expected loss given that loss exceeds VaR_alpha.
+    Equivalently: average of the worst alpha-fraction of period losses.
+
+    The Rockafellar-Uryasev trick turns the (non-smooth) sort-based
+    definition into a linear program by introducing the VaR as a
+    decision variable. Solved with cvxpy.
+    """
+    import cvxpy as cp
+
+    R = returns_window.values
+    T, n = R.shape
+
+    w = cp.Variable(n, nonneg=True)
+    var = cp.Variable()
+    # Daily losses (positive = loss): -returns
+    losses = -R @ w
+    excess_loss = cp.pos(losses - var)
+    cvar = var + cp.sum(excess_loss) / (alpha * T)
+
+    problem = cp.Problem(cp.Minimize(cvar), [cp.sum(w) == 1])
+    problem.solve(solver=cp.CLARABEL)
+
+    if w.value is None:
+        # Fall back to equal-weight if solver failed
+        return np.ones(n) / n
+    weights = np.maximum(w.value, 0)
+    weights /= weights.sum()
+    return weights
+
+
 # ---------------------------------------------------------------------------
 # Walk-forward harness
 # ---------------------------------------------------------------------------
