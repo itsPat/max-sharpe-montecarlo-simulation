@@ -218,6 +218,146 @@ def fit_max_sharpe_bl(returns_window, market_caps,
     return _max_sharpe_from_moments(mu, cov, rf_annual)
 
 
+# ---------------------------------------------------------------------------
+# Alternative philosophies — don't use expected returns at all (v5)
+# ---------------------------------------------------------------------------
+
+def fit_risk_parity(returns_window, periods_per_year=252, **kwargs):
+    """Equal-risk-contribution (ERC) portfolio via the Maillard log-barrier.
+
+    Each asset contributes the same amount to total portfolio variance.
+    Doesn't use expected returns at all.
+    """
+    import cvxpy as cp
+    cov = returns_window.cov().values * periods_per_year
+    n = cov.shape[0]
+    w = cp.Variable(n, pos=True)
+    obj = cp.Minimize(
+        0.5 * cp.quad_form(w, cp.psd_wrap(cov)) - (1.0 / n) * cp.sum(cp.log(w))
+    )
+    cp.Problem(obj).solve(solver=cp.CLARABEL)
+    if w.value is None:
+        return np.ones(n) / n
+    weights = np.maximum(w.value, 0)
+    return weights / weights.sum()
+
+
+def fit_max_diversification(returns_window, periods_per_year=252, **kwargs):
+    """Choueifaty's maximum diversification portfolio.
+
+    Maximize the diversification ratio (wᵀσ) / sqrt(wᵀΣw), i.e. the
+    ratio of weighted average single-asset vol to portfolio vol.
+    Doesn't use expected returns.
+    """
+    cov = returns_window.cov().values * periods_per_year
+    sigma = np.sqrt(np.diag(cov))
+    n = len(sigma)
+
+    def neg_dr(w):
+        port_vol = np.sqrt(w @ cov @ w)
+        if port_vol == 0:
+            return 0.0
+        return -(w @ sigma) / port_vol
+
+    result = minimize(
+        neg_dr,
+        np.ones(n) / n,
+        method='SLSQP',
+        bounds=[(0.0, 1.0)] * n,
+        constraints=[{'type': 'eq', 'fun': lambda w: w.sum() - 1.0}],
+    )
+    return result.x
+
+
+def fit_hrp(returns_window, periods_per_year=252, **kwargs):
+    """Hierarchical Risk Parity (López de Prado, 2016).
+
+    Cluster assets by correlation distance, then allocate top-down via
+    recursive bisection using inverse-variance within each split.
+    Avoids inverting Σ entirely.
+    """
+    from scipy.spatial.distance import squareform
+    from scipy.cluster.hierarchy import linkage
+
+    cov = returns_window.cov().values
+    corr = returns_window.corr().values
+    n = cov.shape[0]
+
+    # 1. Correlation distance
+    dist = np.sqrt(np.clip(0.5 * (1 - corr), 0, None))
+
+    # 2. Hierarchical clustering (single linkage)
+    link = linkage(squareform(dist, checks=False), method='single')
+
+    # 3. Quasi-diagonalization: leaf order from linkage
+    sort_idx = _hrp_quasi_diag(link, n)
+
+    # 4. Recursive bisection
+    weights = _hrp_recursive_bisection(cov, sort_idx)
+    return weights
+
+
+def _hrp_quasi_diag(link, n_items):
+    link = link.astype(int)
+    sort = pd.Series([link[-1, 0], link[-1, 1]])
+    while sort.max() >= n_items:
+        sort.index = range(0, sort.shape[0] * 2, 2)
+        big = sort[sort >= n_items]
+        i = big.index
+        j = big.values - n_items
+        sort[i] = link[j, 0]
+        df = pd.Series(link[j, 1], index=i + 1)
+        sort = pd.concat([sort, df]).sort_index()
+        sort.index = range(sort.shape[0])
+    return sort.tolist()
+
+
+def _hrp_cluster_var(cov, cluster):
+    sub = cov[np.ix_(cluster, cluster)]
+    inv_var = 1.0 / np.diag(sub)
+    w = inv_var / inv_var.sum()
+    return float(w @ sub @ w)
+
+
+def _hrp_recursive_bisection(cov, sort_idx):
+    n = cov.shape[0]
+    w = np.ones(n)
+    clusters = [list(range(n))]  # work in *sorted* index space
+    sorted_assets = sort_idx     # original-index in sorted order
+    while clusters:
+        new_clusters = []
+        for c in clusters:
+            if len(c) <= 1:
+                continue
+            mid = len(c) // 2
+            c1, c2 = c[:mid], c[mid:]
+            real_c1 = [sorted_assets[i] for i in c1]
+            real_c2 = [sorted_assets[i] for i in c2]
+            v1 = _hrp_cluster_var(cov, real_c1)
+            v2 = _hrp_cluster_var(cov, real_c2)
+            alpha = 1 - v1 / (v1 + v2)
+            for i in c1:
+                w[sorted_assets[i]] *= alpha
+            for i in c2:
+                w[sorted_assets[i]] *= (1 - alpha)
+            new_clusters.append(c1)
+            new_clusters.append(c2)
+        clusters = new_clusters
+    return w / w.sum()
+
+
+def risk_contributions(weights, cov):
+    """Per-asset contribution to total portfolio variance.
+
+    Useful for diagnosing risk parity solutions and comparing how
+    other portfolios distribute risk.
+    """
+    weights = np.asarray(weights)
+    port_var = weights @ cov @ weights
+    marginal = cov @ weights
+    return weights * marginal / port_var
+
+
 def fit_min_cvar(returns_window, alpha=0.05, **kwargs):
     """Long-only minimum-CVaR portfolio via Rockafellar-Uryasev LP.
 
