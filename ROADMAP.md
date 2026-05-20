@@ -7,13 +7,13 @@ turns one knob:
 | v  | Knob turned           | Critique addressed                       | Status |
 |----|-----------------------|------------------------------------------|--------|
 | v0 | (baseline)            | —                                        | done   |
-| v1 | Algorithm correctness | v0's bugs (biased sampler, MC-only)      | todo   |
-| v2 | Evaluation method     | Look-ahead bias                          | todo   |
-| v3 | Risk measure          | "Variance is a garbage risk measure"     | todo   |
-| v4 | Estimators            | "Estimation error maximization" (Michaud) | todo   |
-| v5 | Philosophy            | All of the above, sideways               | todo   |
-| v6 | Frictions/constraints | Real-world implementability              | todo   |
-| v7 | Distribution/regimes  | Fat tails + correlation breakdown        | todo   |
+| v1 | Algorithm correctness | v0's bugs (biased sampler, MC-only)      | done   |
+| v2 | Evaluation method     | Look-ahead bias                          | done   |
+| v3 | Risk measure          | "Variance is a garbage risk measure"     | done   |
+| v4 | Estimators            | "Estimation error maximization" (Michaud) | done   |
+| v5 | Philosophy            | All of the above, sideways               | done   |
+| v6 | Frictions/constraints | Real-world implementability              | done   |
+| v7 | Distribution/regimes  | Fat tails + correlation breakdown        | done   |
 
 ---
 
